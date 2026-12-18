@@ -120,7 +120,7 @@ class Song:
         self.art_url = art_url
 
     def key(self):
-        return (self.title, self.artist, self.playing)
+        return (self.title, self.artist, self.playing, self.art is not None or bool(self.art_url))
 
 
 def _fetch(url):
@@ -185,6 +185,11 @@ def _find_adapter():
         if getattr(sys, "frozen", False):  # (inside the packaged app: Contents/Resources on a Mac)
             roots.insert(0, os.path.join(os.path.dirname(sys.executable), "..", "Resources", "mediaremote-adapter"))
             roots.insert(0, os.path.join(getattr(sys, "_MEIPASS", HERE), "mediaremote-adapter"))
+        roots = [os.path.realpath(root) for root in roots]  # (the helper wants absolute, plain paths)
+        if sys.platform == "darwin":
+            for root in roots:  # (downloaded: macOS may refuse to load the helper until this mark is gone)
+                if os.path.isdir(root):
+                    subprocess.run(["xattr", "-dr", "com.apple.quarantine", root], capture_output=True)
         walk = [w for root in roots for w in os.walk(root)]
         for folder, dirs, files in walk:
             if "mediaremote-adapter.pl" in files and script is None:
@@ -200,14 +205,26 @@ def _find_adapter():
     return _adapter
 
 
+def music_source():
+    """For the menu: where the song comes from on this computer."""
+    if sys.platform == "darwin":
+        return "any player (helper ok)" if _find_adapter() else "Music and Spotify only (no helper)"
+    if sys.platform.startswith("win"):
+        return "Windows media controls"
+    return "players via playerctl"
+
+
 def now_playing_mac_adapter(adapter):
     """Whatever is in macOS's Now Playing (Music, Spotify, TIDAL, browsers...)."""
     import base64
 
     script, framework = adapter
     try:
-        out = subprocess.run(["/usr/bin/perl", script, framework, "get"], capture_output=True, text=True,
-                             timeout=10).stdout.strip()
+        done = subprocess.run(["/usr/bin/perl", script, framework, "get"], capture_output=True, text=True,
+                              timeout=10)
+        out = done.stdout.strip()
+        if done.returncode and done.stderr.strip():
+            print("mediaremote-adapter: %s" % done.stderr.strip()[:300])
         info = json.loads(out) if out else None
     except Exception as error:
         print("mediaremote-adapter:", error)
@@ -400,7 +417,7 @@ class UsbLink:
     def __init__(self, port):
         import serial
 
-        self.port = serial.Serial(port, 115200, timeout=0, write_timeout=5)
+        self.port = serial.Serial(port, 115200, timeout=0, write_timeout=60)  # (a cover can take a few seconds)
         self.where = port
         self.lines = Lines()
 
@@ -516,6 +533,7 @@ class Engine:
         self.test_asked = False
         self.reconnect_asked = False
         self.stopping = False
+        self.sent = None  # the last song whose cover was sent
 
     def say(self, status):
         if status != self.status:
@@ -597,8 +615,13 @@ class Engine:
                     self.song = song if song.playing and song.title else None
                     self.on_change()
                     if self.song is not None:
-                        print("Now playing: %s - %s" % (song.title, song.artist))
-                        await self.link.send(pack(COVER, make_picture(song, self.info["size"], self.info["rotation"])))
+                        picture = make_picture(song, self.info["size"], self.info["rotation"])
+                        print("Now playing: %s - %s (%s; sending %d KB over %s)" % (
+                            song.title, song.artist, "with cover art" if song.art or song.art_url else "no cover art",
+                            len(picture) // 1024, self.link.name))
+                        await self.link.send(pack(COVER, picture))
+                        self.sent = "%s - %s" % (song.title, song.artist)
+                        print("Sent.")
                     else:
                         await self.link.send(pack(HIDE))
                 await self.link.receive()  # (nothing to read, but keeps the buffer empty)

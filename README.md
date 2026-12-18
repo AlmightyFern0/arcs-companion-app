@@ -1,4 +1,4 @@
-**Colleagues:** see [INSTALL.md](INSTALL.md) for the no-terminal install. The rest of this page is for whoever builds and maintains the app.
+**Colleagues:** download the app from the [Companion Eyes download page](https://github.com/AlmightyFern0/arcs-companion-app/releases/tag/companion-v1.0) and follow [INSTALL.md](INSTALL.md). The rest of this page is for whoever builds and maintains the app.
 
 ## Building the downloads
 Put this folder in a GitHub repo (the workflow is in `.github/workflows/build.yml`). Push a tag such as `companion-v1.0`, and GitHub builds the Mac app, the Windows .exe and the Linux package and attaches them to a Release. You can also run it by hand from the Actions tab. The apps are not code-signed, so people see a one-time warning (see INSTALL.md). For a wide rollout, signing them (an Apple Developer ID, and a Windows code-signing certificate) removes those warnings.

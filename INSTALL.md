@@ -4,7 +4,7 @@ Companion Eyes shows the album cover of the song you're playing on your desk eye
 It sits quietly in the menu bar (Mac) or system tray (Windows, Linux).
 
 ## 1. Download
-Get the file for your computer from the team's download page (the GitHub Release):
+Get the file for your computer from the [Companion Eyes download page](https://github.com/AlmightyFern0/arcs-companion-app/releases/tag/companion-v1.0):
 - **Mac:** `Companion-Eyes-macOS.zip`
 - **Windows:** `Companion-Eyes-Windows.zip`
 - **Linux:** `Companion-Eyes-Linux.tar.gz`

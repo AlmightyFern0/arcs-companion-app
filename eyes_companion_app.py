@@ -31,6 +31,32 @@ def settings_folder():
 
 
 SETTINGS = os.path.join(settings_folder(), "settings.json")
+LOG = os.path.join(settings_folder(), "log.txt")
+
+
+def start_log():
+    """Everything the app says goes to log.txt (menu: Open the log). A
+    packaged app has no terminal to print to (on Windows printing would
+    even fail)."""
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 512 * 1024:
+            os.replace(LOG, LOG + ".old")
+        log = open(LOG, "a", buffering=1, encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    sys.stdout = sys.stderr = log
+    import time
+    print("--- %s started %s ---" % (APP_NAME, time.strftime("%Y-%m-%d %H:%M:%S")))
+
+
+def open_file(path):
+    import subprocess
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", "-t", path])
+    elif sys.platform.startswith("win"):
+        os.startfile(path)  # type: ignore[attr-defined]
+    else:
+        subprocess.Popen(["xdg-open", path])
 DEFAULTS = {"link": "auto", "unit": None}
 
 
@@ -172,9 +198,14 @@ class App:
             Item("My eyes", Menu(units)),
             Item("Connect by", Menu(link_item("Cable or Bluetooth", "auto"), link_item("Cable only", "usb"),
                                     link_item("Bluetooth only", "bluetooth"))),
+            Item(lambda _: ("Last cover sent: %s" % e.sent)[:60] if e.sent else "No cover sent yet", None,
+                 enabled=False),
+            Item(lambda _: "Music: " + core.music_source(), None, enabled=False),
+            Menu.SEPARATOR,
             Item("Send a test picture", self.test, enabled=lambda _: e.link is not None),
             Item("Start when I log in", self.toggle_login, checked=lambda _: starts_at_login()),
             Menu.SEPARATOR,
+            Item("Open the log", lambda: open_file(LOG)),
             Item("Quit", self.quit),
         )
 
@@ -240,6 +271,7 @@ def main():
     if len(sys.argv) > 1:  # (any options: behave like the command line)
         asyncio.run(core.main())
         return
+    start_log()
     App().run()
 
 
