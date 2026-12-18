@@ -1,0 +1,135 @@
+# Builds Companion Eyes for macOS, Windows and Linux with PyInstaller.
+# - Push a tag like companion-v1.0: builds all three and attaches them to a GitHub Release.
+# - Actions tab > "Build Companion Eyes" > Run workflow: builds all three as downloadable
+#   artifacts (no Release), handy to check a change before tagging.
+name: Build Companion Eyes
+
+on:
+  push:
+    tags: ["companion-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # (to create the Release)
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  macos:
+    runs-on: macos-latest  # (Apple Silicon: the app runs on M-series Macs)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build mediaremote-adapter (TIDAL, browsers on macOS 15.4+)
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          bash setup_mac.sh
+          # Keep only what the app needs: the perl script and the framework.
+          mkdir -p adapter
+          cp "$(find mediaremote-adapter -name mediaremote-adapter.pl -not -path '*/.git/*' | head -1)" adapter/
+          cp -R "$(find mediaremote-adapter/build -name MediaRemoteAdapter.framework -type d | head -1)" adapter/
+          ls -R adapter | head -20
+
+      - name: Build the app
+        run: |
+          pyinstaller --noconfirm --windowed --name "Companion Eyes" \
+            --icon icon.png \
+            --osx-bundle-identifier com.arcs.companion-eyes \
+            --hidden-import pystray._darwin \
+            --add-data "adapter:mediaremote-adapter" \
+            eyes_companion_app.py
+
+      - name: Menu-bar only, and the permission prompts macOS requires
+        run: |
+          PLIST="dist/Companion Eyes.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy \
+            -c "Add :LSUIElement bool true" \
+            -c "Add :NSBluetoothAlwaysUsageDescription string 'Companion Eyes uses Bluetooth to send album covers to your desk eyes.'" \
+            -c "Add :NSAppleEventsUsageDescription string 'Companion Eyes reads the song playing in Music or Spotify to show its cover.'" \
+            "$PLIST"
+          # Editing Info.plist breaks the ad-hoc signature: sign again (still unsigned for Gatekeeper).
+          codesign --force --deep --sign - "dist/Companion Eyes.app"
+
+      - name: Zip
+        run: ditto -c -k --keepParent "dist/Companion Eyes.app" Companion-Eyes-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Companion-Eyes-macOS
+          path: Companion-Eyes-macOS.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build the app
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name "Companion Eyes"
+          --icon icon.png
+          --hidden-import pystray._win32
+          --collect-submodules winrt
+          eyes_companion_app.py
+
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path "dist/Companion Eyes.exe" -DestinationPath Companion-Eyes-Windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Companion-Eyes-Windows
+          path: Companion-Eyes-Windows.zip
+
+  linux:
+    runs-on: ubuntu-22.04  # (older glibc: the binary runs on more distributions)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build the app
+        run: |
+          pyinstaller --noconfirm --onefile --name companion-eyes \
+            --hidden-import pystray._xorg \
+            eyes_companion_app.py
+
+      - name: Package (what install-linux.sh expects next to it)
+        run: |
+          mkdir -p Companion-Eyes
+          cp dist/companion-eyes icon.png install-linux.sh Companion-Eyes/
+          chmod +x Companion-Eyes/companion-eyes Companion-Eyes/install-linux.sh
+          tar -czf Companion-Eyes-Linux.tar.gz Companion-Eyes
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Companion-Eyes-Linux
+          path: Companion-Eyes-Linux.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Companion-Eyes-macOS.zip
+            Companion-Eyes-Windows.zip
+            Companion-Eyes-Linux.tar.gz

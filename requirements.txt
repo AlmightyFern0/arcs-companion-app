@@ -1,0 +1,8 @@
+pillow>=10.1
+pyserial>=3.5
+bleak>=1.0
+pystray>=0.19
+winrt-Windows.Media.Control; sys_platform == "win32"
+winrt-Windows.Storage.Streams; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-runtime; sys_platform == "win32"
