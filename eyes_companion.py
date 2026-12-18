@@ -41,7 +41,7 @@ import urllib.request
 
 # --- the messages (the same as companion.py on the board) ---
 MAGIC = b"EYE1"
-HELLO, COVER, HIDE, PART, GOT = 1, 3, 4, 5, 6
+HELLO, COVER, HIDE, PART, GOT, LINE = 1, 3, 4, 5, 6, 7
 PART_SIZE = 2048
 HEADER = 13
 SERVICE = "3b5e0001-6c1d-4e2a-9f3e-6b7a8c9d0e1f"
@@ -362,9 +362,40 @@ def _fit(draw, text, font, width):
     return text + "…"
 
 
-def make_picture(song, size=320, rotation=0):
-    """A round size x size JPEG: the cover, with the title and artist at the
-    bottom, turned clockwise by `rotation` degrees for the board's screen."""
+def _screen_rect(rotation, size, x, y, w, h):
+    """The board's Painter.rect: a box in the face's directions to the screen's."""
+    if rotation == 90:
+        return size - y - h, x, h, w
+    if rotation == 180:
+        return size - x - w, size - y - h, w, h
+    if rotation == 270:
+        return y, size - x - w, h, w
+    return x, y, w, h
+
+
+_LEFT = {0: (-1, 0), 90: (0, -1), 180: (1, 0), 270: (0, 1)}  # the face's "left", on the screen
+
+
+def _jpeg(picture, limit=96 * 1024):
+    out = io.BytesIO()
+    for quality in (85, 75, 65, 55, 45):  # (baseline: what the board decodes; kept under the limit)
+        out.seek(0)
+        out.truncate()
+        picture.save(out, "JPEG", quality=quality)
+        if out.tell() <= limit:
+            break
+    return out.getvalue()
+
+
+def make_picture(song, size=320, rotation=0, rolling=False):
+    """The cover for the board: (a round size x size JPEG, [line strips]).
+    The cover fills the screen; the title and artist go on its dark bottom.
+    With rolling (boards from version 3), a line too long to fit comes back
+    as a strip (see the board's Marquee) that rolls from right to left;
+    without, it's cut short with "...". All turned clockwise by `rotation`
+    degrees for the board's screen."""
+    import struct
+
     from PIL import Image, ImageDraw, ImageOps
 
     picture = None
@@ -377,23 +408,45 @@ def make_picture(song, size=320, rotation=0):
         picture = Image.new("RGB", (size, size), (25, 25, 35))
         d = ImageDraw.Draw(picture)
         c = size // 2
-        d.ellipse((c - 50, c + 10, c - 10, c + 45), fill=(200, 200, 220))
-        d.rectangle((c - 16, c - 70, c - 10, c + 28), fill=(200, 200, 220))
-        d.polygon([(c - 10, c - 70), (c + 40, c - 50), (c + 40, c - 30), (c - 10, c - 50)], fill=(200, 200, 220))
-    # Darken the bottom for the words.
+        k = size / 320
+        d.ellipse((c - 50 * k, c + 10 * k, c - 10 * k, c + 45 * k), fill=(200, 200, 220))
+        d.rectangle((c - 16 * k, c - 70 * k, c - 10 * k, c + 28 * k), fill=(200, 200, 220))
+        d.polygon([(c - 10 * k, c - 70 * k), (c + 40 * k, c - 50 * k), (c + 40 * k, c - 30 * k),
+                   (c - 10 * k, c - 50 * k)], fill=(200, 200, 220))
+    # The bottom fades to black, then is black, for the words.
     shade = Image.new("L", (size, size), 0)
     sd = ImageDraw.Draw(shade)
-    top = int(size * 0.62)
+    top, black = int(size * 0.56), int(size * 0.71)
     for y in range(top, size):
-        sd.line((0, y, size, y), fill=int(200 * (y - top) / (size - top)))
+        sd.line((0, y, size, y), fill=min(255, int(255 * (y - top) / (black - top))))
     picture = Image.composite(Image.new("RGB", (size, size), (0, 0, 0)), picture, shade)
     d = ImageDraw.Draw(picture)
     big, small = _font(int(size * 0.075), bold=True), _font(int(size * 0.06))
+    lines = []
     for text, font, y in ((song.title, big, 0.77), (song.artist, small, 0.86)):
-        if text:
-            w = size * (0.62 if y > 0.8 else 0.74)  # (the circle is narrower lower down)
-            text = _fit(d, text, font, w)
-            d.text((size / 2, size * y), text, font=font, fill=(255, 255, 255), anchor="mm")
+        if not text:
+            continue
+        w = size * (0.66 if y > 0.8 else 0.76)  # (the circle is narrower lower down)
+        if not rolling or d.textlength(text, font=font) <= w:
+            d.text((size / 2, size * y), _fit(d, text, font, w), font=font, fill=(255, 255, 255), anchor="mm")
+            continue
+        # Too long: a strip of its own, text + gap + text, on black.
+        ascent, descent = font.getmetrics()
+        h = (ascent + descent + 8 + 1) & ~1
+        text_w = int(d.textlength(text, font=font)) + 1
+        period = (text_w + int(size * 0.15) + 1) & ~1
+        strip_w = (period + int(w) + 2) & ~1
+        strip = Image.new("RGB", (strip_w, h), (0, 0, 0))
+        sd = ImageDraw.Draw(strip)
+        for at in (0, period):
+            sd.text((at, h / 2), text, font=font, fill=(255, 255, 255), anchor="lm")
+        fx = int((size - w) / 2) & ~1
+        fy = int(size * y - h / 2) & ~1
+        x, yy, _, _ = _screen_rect(rotation, size, fx, fy, strip_w, h)
+        dx, dy = _LEFT.get(rotation, (-1, 0))
+        if rotation:
+            strip = strip.rotate(-rotation, expand=True)
+        lines.append(struct.pack("<hhhhH", x, yy, dx, dy, period) + _jpeg(strip, 48 * 1024))
     # Round, on black (the screen is round too).
     mask = Image.new("L", (size * 4, size * 4), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
@@ -401,14 +454,7 @@ def make_picture(song, size=320, rotation=0):
     picture = Image.composite(picture, Image.new("RGB", (size, size), (0, 0, 0)), mask)
     if rotation:
         picture = picture.rotate(-rotation)  # (PIL turns anticlockwise)
-    out = io.BytesIO()
-    for quality in (80, 70, 60, 50):  # (baseline: what the board decodes; kept under 64 KB)
-        out.seek(0)
-        out.truncate()
-        picture.save(out, "JPEG", quality=quality)
-        if out.tell() <= 64 * 1024:
-            break
-    return out.getvalue()
+    return _jpeg(picture), lines
 
 
 # --- the links ---
@@ -514,23 +560,20 @@ async def hello(link):
     return None
 
 
-async def send_cover(link, info, jpeg):
-    """Send a cover. Boards from version 2 take it in small pieces, each one
-    answered (GOT) before the next, and sent again if the answer doesn't
-    come: nothing is lost over a busy cable or radio."""
-    if info.get("version", 1) < 2:
-        await link.send(pack(COVER, jpeg))
-        return
-    pieces = [jpeg[i:i + PART_SIZE] for i in range(0, len(jpeg), PART_SIZE)]
+async def send_whole(link, kind, data):
+    """Send a message in small pieces, each one answered (GOT) before the
+    next, and sent again if the answer doesn't come: nothing is lost over a
+    busy cable or radio. (Boards from version 2.)"""
+    pieces = [data[i:i + PART_SIZE] for i in range(0, len(data), PART_SIZE)] or [b""]
     reader = Reader()
     for index, piece in enumerate(pieces):
-        for attempt in range(4):
-            await link.send(pack(PART, struct.pack("<HH", index, len(pieces)) + piece))
-            end = time.monotonic() + 2
+        for attempt in range(6):
+            await link.send(pack(PART, struct.pack("<HHB", index, len(pieces), kind) + piece))
+            end = time.monotonic() + 3
             got = False
             while not got and time.monotonic() < end:
-                for kind, payload in reader.feed(await link.receive()):
-                    if kind == GOT and len(payload) >= 2 and struct.unpack("<H", payload[:2])[0] == index:
+                for k, payload in reader.feed(await link.receive()):
+                    if k == GOT and len(payload) >= 2 and struct.unpack("<H", payload[:2])[0] == index:
                         got = True
                 if not got:
                     await asyncio.sleep(0.01)
@@ -539,6 +582,20 @@ async def send_cover(link, info, jpeg):
             print("Piece %d of %d not answered, sending it again" % (index + 1, len(pieces)))
         else:
             raise OSError("the eyes stopped answering (piece %d of %d)" % (index + 1, len(pieces)))
+
+
+async def send_cover(link, info, song):
+    """Make the cover for this board and send it (with any rolling lines
+    first). Returns its size in bytes."""
+    version = info.get("version", 1)
+    jpeg, lines = make_picture(song, info["size"], info["rotation"], rolling=version >= 3)
+    if version < 2:
+        await link.send(pack(COVER, jpeg))
+        return len(jpeg)
+    for line in lines:
+        await send_whole(link, LINE, line)
+    await send_whole(link, COVER, jpeg)
+    return len(jpeg) + sum(len(line) for line in lines)
 
 
 class Engine:
@@ -632,7 +689,7 @@ class Engine:
                 if self.test_asked or once_test:
                     self.test_asked = False
                     song = Song("Test picture", "Companion Eyes", True)
-                    await send_cover(self.link, self.info, make_picture(song, self.info["size"], self.info["rotation"]))
+                    await send_cover(self.link, self.info, song)
                     print("Sent a test picture.")
                     if once_test:
                         await self.drop()
@@ -643,13 +700,12 @@ class Engine:
                     self.song = song if song.playing and song.title else None
                     self.on_change()
                     if self.song is not None:
-                        picture = make_picture(song, self.info["size"], self.info["rotation"])
-                        print("Now playing: %s - %s (%s; sending %d KB over %s)" % (
+                        print("Now playing: %s - %s (%s; sending over %s)" % (
                             song.title, song.artist, "with cover art" if song.art or song.art_url else "no cover art",
-                            len(picture) // 1024, self.link.name))
-                        await send_cover(self.link, self.info, picture)
+                            self.link.name))
+                        sent = await send_cover(self.link, self.info, song)
                         self.sent = "%s - %s" % (song.title, song.artist)
-                        print("Sent.")
+                        print("Sent (%d KB)." % (sent // 1024))
                     else:
                         await self.link.send(pack(HIDE))
                 await self.link.receive()  # (nothing to read, but keeps the buffer empty)
