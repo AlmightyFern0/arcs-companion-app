@@ -41,7 +41,8 @@ import urllib.request
 
 # --- the messages (the same as companion.py on the board) ---
 MAGIC = b"EYE1"
-HELLO, COVER, HIDE = 1, 3, 4
+HELLO, COVER, HIDE, PART, GOT = 1, 3, 4, 5, 6
+PART_SIZE = 2048
 HEADER = 13
 SERVICE = "3b5e0001-6c1d-4e2a-9f3e-6b7a8c9d0e1f"
 CHANNEL = "3b5e0002-6c1d-4e2a-9f3e-6b7a8c9d0e1f"
@@ -513,6 +514,33 @@ async def hello(link):
     return None
 
 
+async def send_cover(link, info, jpeg):
+    """Send a cover. Boards from version 2 take it in small pieces, each one
+    answered (GOT) before the next, and sent again if the answer doesn't
+    come: nothing is lost over a busy cable or radio."""
+    if info.get("version", 1) < 2:
+        await link.send(pack(COVER, jpeg))
+        return
+    pieces = [jpeg[i:i + PART_SIZE] for i in range(0, len(jpeg), PART_SIZE)]
+    reader = Reader()
+    for index, piece in enumerate(pieces):
+        for attempt in range(4):
+            await link.send(pack(PART, struct.pack("<HH", index, len(pieces)) + piece))
+            end = time.monotonic() + 2
+            got = False
+            while not got and time.monotonic() < end:
+                for kind, payload in reader.feed(await link.receive()):
+                    if kind == GOT and len(payload) >= 2 and struct.unpack("<H", payload[:2])[0] == index:
+                        got = True
+                if not got:
+                    await asyncio.sleep(0.01)
+            if got:
+                break
+            print("Piece %d of %d not answered, sending it again" % (index + 1, len(pieces)))
+        else:
+            raise OSError("the eyes stopped answering (piece %d of %d)" % (index + 1, len(pieces)))
+
+
 class Engine:
     """Keeps the eyes up to date with what's playing: finds the board (cable
     first, then Bluetooth), sends a new cover when the song changes, and
@@ -604,7 +632,7 @@ class Engine:
                 if self.test_asked or once_test:
                     self.test_asked = False
                     song = Song("Test picture", "Companion Eyes", True)
-                    await self.link.send(pack(COVER, make_picture(song, self.info["size"], self.info["rotation"])))
+                    await send_cover(self.link, self.info, make_picture(song, self.info["size"], self.info["rotation"]))
                     print("Sent a test picture.")
                     if once_test:
                         await self.drop()
@@ -619,7 +647,7 @@ class Engine:
                         print("Now playing: %s - %s (%s; sending %d KB over %s)" % (
                             song.title, song.artist, "with cover art" if song.art or song.art_url else "no cover art",
                             len(picture) // 1024, self.link.name))
-                        await self.link.send(pack(COVER, picture))
+                        await send_cover(self.link, self.info, picture)
                         self.sent = "%s - %s" % (song.title, song.artist)
                         print("Sent.")
                     else:
