@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Companion app for the eyes: shows the album cover of the song playing on
-this computer on the eyes' screen, over the USB cable or Bluetooth.
+this computer on the eyes' screen, over the USB cable or Bluetooth. With the
+v18 eyes (the menu) it also tells them what's playing (the gorilla listens
+along), takes their music player's play/pause/next/previous buttons, sends
+them the timer lengths and the Wi-Fi to use, and forgets a unit when it asks.
 
 Works with Apple Music, Spotify, TIDAL and the system's own player:
 - macOS: anything in the menu bar's Now Playing (Music, Spotify, TIDAL,
@@ -19,6 +22,10 @@ Works with Apple Music, Spotify, TIDAL and the system's own player:
     python3 eyes_companion.py --list           # the units it can see, then stop
     python3 eyes_companion.py --test           # send a test picture, then stop
     python3 eyes_companion.py --now            # show what's playing, as the app sees it
+    python3 eyes_companion.py --set-timer 10   # the menu's Timer: 10 minutes
+    python3 eyes_companion.py --set-pomodoro 25,5,15,4   # focus, break, long break (minutes), rounds
+    python3 eyes_companion.py --set-wifi "office wifi"   # asks for the password; USB cable only
+    python3 eyes_companion.py --control next   # press the eyes' music buttons from here (toggle/next/previous)
 
 Needs: pip install pillow pyserial bleak
   Windows also: pip install winrt-Windows.Media.Control winrt-Windows.Storage.Streams winrt-Windows.Foundation
@@ -29,6 +36,7 @@ See README.md next to this file.
 import argparse
 import asyncio
 import binascii
+import hashlib
 import io
 import json
 import os
@@ -39,15 +47,19 @@ import tempfile
 import time
 import urllib.request
 
+APP_VERSION = "2.0"  # (2.0: v18 eyes: what's playing, music buttons, settings, forget)
+
 # --- the messages (the same as companion.py on the board) ---
 MAGIC = b"EYE1"
 HELLO, COVER, HIDE, PART, GOT, LINE = 1, 3, 4, 5, 6, 7
+NOW, CONTROL, SETTINGS, SAVED, FORGET = 8, 9, 10, 11, 12  # (boards from version 4)
 PART_SIZE = 2048
 HEADER = 13
 SERVICE = "3b5e0001-6c1d-4e2a-9f3e-6b7a8c9d0e1f"
 CHANNEL = "3b5e0002-6c1d-4e2a-9f3e-6b7a8c9d0e1f"
 BOARD_NAMES = ("Waveshare", "CircuitPython", "ESP32-S3", "AMOLED")  # (how the board's USB port describes itself)
 POLL = 2.0  # seconds between looks at what's playing
+KEEP_ALIVE = 5.0  # seconds: NOW goes out at least this often (the eyes count the app gone after 10)
 
 
 def pack(kind, payload=b""):
@@ -113,15 +125,28 @@ class Lines:
 
 # --- what's playing ---
 class Song:
-    def __init__(self, title, artist, playing, art=None, art_url=None):
+    def __init__(self, title, artist, playing, art=None, art_url=None, source=None):
         self.title = title or ""
         self.artist = artist or ""
         self.playing = playing
         self.art = art  # image bytes, or None
         self.art_url = art_url
+        self.source = source  # which player it's in (to send its buttons to the same one)
 
     def key(self):
         return (self.title, self.artist, self.playing, self.art is not None or bool(self.art_url))
+
+    @property
+    def track(self):
+        """A short id that changes with the song."""
+        if not self.title:
+            return ""
+        return hashlib.sha1(("%s\0%s" % (self.title, self.artist)).encode("utf-8", "replace")).hexdigest()[:12]
+
+    def now(self):
+        """What goes in a NOW message."""
+        return {"playing": bool(self.playing and self.title), "title": self.title[:120],
+                "artist": self.artist[:120], "track": self.track}
 
 
 def _fetch(url):
@@ -147,15 +172,16 @@ if application "Spotify" is running then
     tell application "Spotify"
         if player state is playing then
             set t to current track
-            return "spotify" & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (artwork url of t)
+            return "spotify" & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (artwork url of t) & linefeed & "playing"
         end if
     end tell
 end if
 if application "Music" is running then
     tell application "Music"
-        if player state is playing then
+        if player state is playing or player state is paused then
             set t to current track
             set out to "music" & linefeed & (name of t) & linefeed & (artist of t) & linefeed
+            set st to (player state as text)
             try
                 set d to raw data of artwork 1 of t
                 set f to open for access (POSIX file "%s") with write permission
@@ -164,7 +190,15 @@ if application "Music" is running then
                 close access f
                 set out to out & "%s"
             end try
-            return out
+            return out & linefeed & st
+        end if
+    end tell
+end if
+if application "Spotify" is running then
+    tell application "Spotify"
+        if player state is paused then
+            set t to current track
+            return "spotify" & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (artwork url of t) & linefeed & "paused"
         end if
     end tell
 end if
@@ -240,7 +274,8 @@ def now_playing_mac_adapter(adapter):
             art = None
     elif not isinstance(art, (bytes, bytearray)):
         art = None
-    return Song(info.get("title"), info.get("artist"), bool(info.get("playing")), art=art)
+    return Song(info.get("title"), info.get("artist"), bool(info.get("playing")), art=art,
+                source=info.get("bundleIdentifier") or "nowplaying")
 
 
 def now_playing_mac():
@@ -261,8 +296,9 @@ def now_playing_mac():
         return Song("", "", False)
     source, title, artist = lines[0], lines[1], lines[2]
     where = lines[3] if len(lines) > 3 else ""
+    playing = (lines[4] if len(lines) > 4 else "playing") == "playing"
     if source == "spotify":
-        return Song(title, artist, True, art_url=where)
+        return Song(title, artist, playing, art_url=where, source="spotify")
     art = None
     if where:
         try:
@@ -270,7 +306,7 @@ def now_playing_mac():
                 art = f.read()
         except OSError:
             pass
-    return Song(title, artist, True, art=art)
+    return Song(title, artist, playing, art=art, source="music")
 
 
 async def now_playing_windows():
@@ -281,17 +317,13 @@ async def now_playing_windows():
     from winrt.windows.storage.streams import Buffer, DataReader, InputStreamOptions
 
     manager = await Manager.request_async()
-    # Every player that shows in the media controls (Apple Music, Spotify,
-    # TIDAL, Media Player, browsers...): the one playing, else the current one.
-    sessions = list(manager.get_sessions())
-    session = next((x for x in sessions if x.get_playback_info().playback_status == Status.PLAYING), None) \
-        or manager.get_current_session()
+    session = _windows_session(manager, Status)
     if session is None:
         return Song("", "", False)
     props = await session.try_get_media_properties_async()
     playing = session.get_playback_info().playback_status == Status.PLAYING
     art = None
-    if playing and props.thumbnail is not None:
+    if props.thumbnail is not None:  # (paused too: the eyes' music player shows it)
         try:
             stream = await props.thumbnail.open_read_async()
             buffer = Buffer(stream.size)
@@ -302,15 +334,29 @@ async def now_playing_windows():
             art = bytes(data)
         except Exception as error:
             print("Couldn't read the cover:", error)
-    return Song(props.title, props.artist, playing, art=art)
+    return Song(props.title, props.artist, playing, art=art, source=session.source_app_user_model_id)
+
+
+def _windows_session(manager, Status, source=None):
+    """Every player that shows in the media controls (Apple Music, Spotify,
+    TIDAL, Media Player, browsers...): the one named `source`, else the one
+    playing, else the current one."""
+    sessions = list(manager.get_sessions())
+    if source:
+        for x in sessions:
+            if x.source_app_user_model_id == source:
+                return x
+    return next((x for x in sessions if x.get_playback_info().playback_status == Status.PLAYING), None) \
+        or manager.get_current_session()
 
 
 def now_playing_linux():
-    """Every MPRIS player (playerctl --all-players): the first one playing."""
+    """Every MPRIS player (playerctl --all-players): the first one playing,
+    else the first one paused."""
     try:
         out = subprocess.run(
             ["playerctl", "--all-players", "metadata", "--format",
-             "{{status}}\t{{title}}\t{{artist}}\t{{mpris:artUrl}}"],
+             "{{status}}\t{{title}}\t{{artist}}\t{{mpris:artUrl}}\t{{playerName}}"],
             capture_output=True, text=True, timeout=5)
     except FileNotFoundError:
         print("playerctl isn't installed (sudo apt install playerctl)")
@@ -320,21 +366,125 @@ def now_playing_linux():
         parts = line.split("\t")
         if len(parts) >= 4:
             status, title, artist, url = parts[:4]
-            songs.append(Song(title, artist, status == "Playing", art_url=url))
-    playing = [x for x in songs if x.playing]
+            song = Song(title, artist, status == "Playing", art_url=url, source=parts[4] if len(parts) > 4 else None)
+            song.paused = status == "Paused"
+            songs.append(song)
+    playing = [x for x in songs if x.playing] or [x for x in songs if getattr(x, "paused", False)]
     return playing[0] if playing else Song("", "", False)
 
 
 async def now_playing():
+    """The song in the computer's player (playing, else paused), or None if
+    it can't be read. (The slow looks run in a thread, so the eyes' button
+    presses are still heard meanwhile.)"""
+    loop = asyncio.get_running_loop()
     if sys.platform == "darwin":
-        song = now_playing_mac()
+        song = await loop.run_in_executor(None, now_playing_mac)
     elif sys.platform.startswith("win"):
         song = await now_playing_windows()
     else:
-        song = now_playing_linux()
-    if song is not None and song.playing and song.art is None and song.art_url:
-        song.art = _fetch(song.art_url)
+        song = await loop.run_in_executor(None, now_playing_linux)
+    if song is not None and song.title and song.art is None and song.art_url:
+        if _art_cache[0] != song.art_url:  # (fetched once per song, not at every look)
+            _art_cache[:] = [song.art_url, await loop.run_in_executor(None, _fetch, song.art_url)]
+        song.art = _art_cache[1]
     return song
+
+
+_art_cache = [None, None]  # [url, picture]
+
+
+# --- the eyes' music buttons: play/pause, next, previous ---
+_MAC_COMMANDS = {"toggle": 2, "next": 4, "previous": 5}  # (MediaRemote's kMRTogglePlayPause, kMRNextTrack, kMRPreviousTrack)
+_APPLESCRIPT = {"toggle": "playpause", "next": "next track", "previous": "previous track"}
+_PLAYERCTL = {"toggle": "play-pause", "next": "next", "previous": "previous"}
+_WIN_KEYS = {"toggle": 0xB3, "next": 0xB0, "previous": 0xB1}  # (VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK)
+
+
+def _run(command, timeout=5):
+    """Runs a command; True if it worked. (Tests swap this out.)"""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        print("%s: %s" % (command[0], error))
+        return False
+    if done.returncode and done.stderr.strip():
+        print("%s: %s" % (command[0], done.stderr.strip()[:200]))
+    return done.returncode == 0
+
+
+def control_mac(do, source=None):
+    """Through Now Playing (any player) with the helper, else Spotify or Music
+    by AppleScript."""
+    adapter = _find_adapter()
+    if adapter and _run(["/usr/bin/perl", adapter[0], adapter[1], "send", str(_MAC_COMMANDS[do])]):
+        return True
+    apps = ["Spotify", "Music"] if source == "spotify" else ["Music", "Spotify"]
+    for app in apps:
+        script = 'if application "%s" is running then\ntell application "%s" to %s\nreturn "ok"\nend if\nreturn "no"' % (
+            app, app, _APPLESCRIPT[do])
+        try:
+            out = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            print("osascript:", error)
+            return False
+        if out.strip() == "ok":
+            return True
+    return False
+
+
+def control_linux(do, source=None):
+    """playerctl, to the player the song is in (else the one it picks)."""
+    if source and _run(["playerctl", "--player=%s" % source, _PLAYERCTL[do]]):
+        return True
+    return _run(["playerctl", _PLAYERCTL[do]])
+
+
+def _media_key(do):
+    """Windows: press the keyboard's media key (the last resort)."""
+    import ctypes
+
+    key = _WIN_KEYS[do]
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    user32.keybd_event(key, 0, 1, 0)  # (KEYEVENTF_EXTENDEDKEY, down)
+    user32.keybd_event(key, 0, 1 | 2, 0)  # (and up)
+    return True
+
+
+async def control_windows(do, source=None):
+    """The Windows media controls (the same player the song was read from),
+    else the keyboard's media keys."""
+    try:
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        )
+
+        manager = await Manager.request_async()
+        session = _windows_session(manager, Status, source)
+        if session is not None:
+            if do == "toggle":
+                done = await session.try_toggle_play_pause_async()
+            elif do == "next":
+                done = await session.try_skip_next_async()
+            else:
+                done = await session.try_skip_previous_async()
+            if done:
+                return True
+    except Exception as error:
+        print("Windows media controls:", error)
+    return _media_key(do)
+
+
+async def control(do, song=None):
+    """The eyes' music player asked for `do` ("toggle", "next", "previous")."""
+    if do not in _PLAYERCTL:
+        return False
+    source = song.source if song is not None else None
+    if sys.platform.startswith("win"):
+        return await control_windows(do, source)
+    work = control_mac if sys.platform == "darwin" else control_linux
+    return await asyncio.get_running_loop().run_in_executor(None, work, do, source)
 
 
 # --- the picture ---
@@ -494,6 +644,246 @@ class UsbLink:
         self.port.close()
 
 
+# --- Bluetooth pairing with a code (v18 eyes, BLUETOOTH_ENCRYPT = "code") ---
+class PairingFailed(Exception):
+    """Pairing was turned down (here or on the eyes) or didn't finish."""
+
+
+PAIR_HOLD = 120.0  # seconds Bluetooth waits after a turned-down pairing, before asking again
+PAIR_QUESTION = ("Pair with %s?\n\nCheck that the eyes show the same code:\n\n%s\n\n"
+                 "Then tap the eyes to accept there too.")
+
+
+def code_text(code):
+    """123456 (or "123456") -> "123 456", the way both screens show it."""
+    digits = "%06d" % int(code)
+    return digits[:3] + " " + digits[3:]
+
+
+def ask_pairing_console(code, unit):
+    """In a terminal: show the code, ask y/n."""
+    print("\nBluetooth pairing with %s: the code is %s (the eyes show it too)." % (unit, code))
+    if not (getattr(sys.stdin, "isatty", None) and sys.stdin.isatty()):
+        return False
+    try:
+        return input("Same code on the eyes? Type y and Enter, then tap the eyes: ").strip().lower() in ("y", "yes")
+    except (EOFError, OSError):
+        return False
+
+
+LAUNCH = None  # how to start this program again (the tray app sets it; None: Python with this file)
+
+
+def ask_pairing_dialog(code, unit):
+    """A Yes/No window with the code. Windows: the system's message box.
+    Elsewhere: a small window of our own (a second copy of this program,
+    --ask-pairing), or zenity/kdialog if that can't open. Blocks until answered."""
+    text = PAIR_QUESTION % (unit, code)
+    if sys.platform == "win32":
+        import ctypes
+
+        flags = 0x4 | 0x20 | 0x1000 | 0x10000 | 0x40000  # Yes/No, question, system modal, foreground, topmost
+        return ctypes.windll.user32.MessageBoxW(0, text, "Companion Eyes: Bluetooth pairing", flags) == 6
+    command = list(LAUNCH or ([sys.executable] if getattr(sys, "frozen", False)
+                              else [sys.executable, os.path.abspath(__file__)]))
+    tries = [command + ["--ask-pairing", code, unit],
+             ["zenity", "--question", "--title=Companion Eyes", "--text=" + text],
+             ["kdialog", "--title", "Companion Eyes", "--yesno", text]]
+    for args in tries:
+        try:
+            done = subprocess.run(args, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode in (0, 1):
+            return done.returncode == 0
+    return ask_pairing_console(code, unit)
+
+
+def pairing_window(code, unit):
+    """(--ask-pairing CODE UNIT) The Yes/No window; exit code 0 = yes, 1 = no."""
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    yes = messagebox.askyesno("Companion Eyes: Bluetooth pairing", PAIR_QUESTION % (unit, code), parent=root)
+    root.destroy()
+    sys.exit(0 if yes else 1)
+
+
+def ask_pairing(code, unit):
+    """The default question: a terminal asks there, everything else in a window."""
+    if sys.platform != "win32" and getattr(sys.stdin, "isatty", None) and sys.stdin.isatty():
+        return ask_pairing_console(code, unit)
+    return ask_pairing_dialog(code, unit)
+
+
+async def _ask(ask, code, unit):
+    """ask() blocks (a window): run it on a worker thread."""
+    return bool(await asyncio.get_running_loop().run_in_executor(None, ask, code_text(code), unit))
+
+
+async def pair_windows(client, unit, ask):
+    """Windows: pair the way bleak does, but also take "confirm the code"
+    (numeric comparison, which bleak doesn't offer), showing the code with
+    ask(). True when paired (or already paired)."""
+    import threading
+
+    from winrt.windows.devices.enumeration import (DeviceInformation, DevicePairingKinds,
+                                                   DevicePairingProtectionLevel, DevicePairingResultStatus)
+
+    requester = client._backend._requester  # (bleak's WinRT BluetoothLEDevice; no public way to it)
+    info = await DeviceInformation.create_from_id_async(requester.device_information.id)
+    if info.pairing.is_paired:
+        return True
+    custom = info.pairing.custom
+    loop = asyncio.get_running_loop()
+
+    def requested(sender, args):  # (on a Windows thread)
+        kind = args.pairing_kind
+        if kind == DevicePairingKinds.CONFIRM_ONLY:  # (eyes set to "simple": nothing to compare)
+            args.accept()
+            return
+        if kind != DevicePairingKinds.CONFIRM_PIN_MATCH:
+            return  # (not something the eyes do: left unanswered, it fails)
+        deferral = args.get_deferral()
+        pin = args.pin
+
+        def answer():
+            try:
+                if asyncio.run_coroutine_threadsafe(_ask(ask, pin, unit), loop).result(timeout=90):
+                    args.accept()
+            except Exception as error:
+                print("Bluetooth: pairing question:", error)
+            finally:
+                deferral.complete()
+
+        threading.Thread(target=answer, daemon=True).start()
+
+    token = custom.add_pairing_requested(requested)
+    try:
+        result = await custom.pair_with_protection_level_async(
+            DevicePairingKinds.CONFIRM_ONLY | DevicePairingKinds.CONFIRM_PIN_MATCH,
+            DevicePairingProtectionLevel.ENCRYPTION_AND_AUTHENTICATION)
+    finally:
+        custom.remove_pairing_requested(token)
+    ok = result.status in (DevicePairingResultStatus.PAIRED, DevicePairingResultStatus.ALREADY_PAIRED)
+    if not ok:
+        print("Bluetooth: pairing with %s: %s" % (unit, getattr(result.status, "name", result.status)))
+    return ok
+
+
+class PairingAgent:
+    """Linux: what our BlueZ agent answers (the D-Bus part is in pair_linux).
+    BlueZ asks the program that started the pairing first, so this is who
+    shows the code; without it the desktop's own Bluetooth pop-up does."""
+
+    PATH = "/companion_eyes/agent"
+
+    def __init__(self, ask, unit_of):
+        self.ask = ask
+        self.unit_of = unit_of  # D-Bus device path -> the unit's name
+
+    async def confirm(self, device, passkey):
+        return await _ask(self.ask, passkey, self.unit_of(device))
+
+
+def _agent_interface(agent):
+    """agent as an org.bluez.Agent1 D-Bus object (dbus-fast, which bleak uses on Linux)."""
+    from dbus_fast import DBusError
+    from dbus_fast.service import ServiceInterface, method
+
+    rejected = "org.bluez.Error.Rejected"
+
+    class Agent1(ServiceInterface):
+        def __init__(self):
+            super().__init__("org.bluez.Agent1")
+
+        @method()
+        async def RequestConfirmation(self, device: "o", passkey: "u"):  # noqa: F821  (D-Bus types)
+            if not await agent.confirm(device, passkey):
+                raise DBusError(rejected, "Turned down")
+
+        @method()
+        def RequestAuthorization(self, device: "o"):  # noqa: F821  ("simple" eyes: no code)
+            return
+
+        @method()
+        def AuthorizeService(self, device: "o", uuid: "s"):  # noqa: F821
+            return
+
+        @method()
+        def RequestPasskey(self, device: "o") -> "u":  # noqa: F821  (the eyes never ask for these)
+            raise DBusError(rejected, "Not supported")
+
+        @method()
+        def RequestPinCode(self, device: "o") -> "s":  # noqa: F821
+            raise DBusError(rejected, "Not supported")
+
+        @method()
+        def DisplayPasskey(self, device: "o", passkey: "u", entered: "q"):  # noqa: F821
+            return
+
+        @method()
+        def DisplayPinCode(self, device: "o", pincode: "s"):  # noqa: F821
+            return
+
+        @method()
+        def Cancel(self):
+            return
+
+        @method()
+        def Release(self):
+            return
+
+    return Agent1()
+
+
+async def pair_linux(client, unit, ask):
+    """Linux: pair through BlueZ with our agent showing the code (if it can
+    be set up on bleak's D-Bus connection; else the desktop's agent asks).
+    True when paired."""
+    bus = None
+    agent = PairingAgent(ask, lambda path: unit)
+    try:
+        from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+        from dbus_fast import Message
+
+        bus = (await get_global_bluez_manager())._bus  # (bleak's own connection: BlueZ asks its agent)
+        bus.export(PairingAgent.PATH, _agent_interface(agent))
+        reply = await bus.call(Message(destination="org.bluez", path="/org/bluez",
+                                       interface="org.bluez.AgentManager1", member="RegisterAgent",
+                                       signature="os", body=[PairingAgent.PATH, "DisplayYesNo"]))
+        if reply.message_type.name == "ERROR":
+            raise RuntimeError(reply.body)
+    except Exception as error:
+        print("Bluetooth: the code will show in the system's Bluetooth pop-up (%s)" % (error,))
+        if bus is not None:
+            try:
+                bus.unexport(PairingAgent.PATH)
+            except Exception:
+                pass
+        bus = None
+    try:
+        await client.pair()
+        return True
+    except Exception as error:
+        print("Bluetooth: pairing with %s: %s" % (unit, error))
+        return False
+    finally:
+        if bus is not None:
+            try:
+                from dbus_fast import Message
+
+                await bus.call(Message(destination="org.bluez", path="/org/bluez",
+                                       interface="org.bluez.AgentManager1", member="UnregisterAgent",
+                                       signature="o", body=[PairingAgent.PATH]))
+                bus.unexport(PairingAgent.PATH)
+            except Exception:
+                pass
+
+
 class BleLink:
     name = "Bluetooth"
 
@@ -514,7 +904,10 @@ class BleLink:
         return sorted(units, key=lambda u: u[0])
 
     @classmethod
-    async def connect(cls, unit=None):
+    async def connect(cls, unit=None, ask=None):
+        """Connect (and pair, if this computer hasn't yet) to the unit, or the
+        first one found. ask(code, unit) -> bool: shows a pairing code to
+        the person (code like "123 456"); None: ask_pairing."""
         from bleak import BleakClient
 
         units = await cls.scan()
@@ -525,6 +918,33 @@ class BleLink:
         name, device = units[0]
         client = BleakClient(device)
         await client.connect()
+        # The eyes' Bluetooth link is private (v18): this computer pairs with
+        # them once. With BLUETOOTH_ENCRYPT = "code" on the eyes, both screens
+        # show the same 6-digit code: say yes here (or in the system's own
+        # pop-up) and tap the eyes. See "Pairing" in README.md.
+        # - macOS can't be asked to pair: it does it by itself when we
+        #   subscribe below, with its own pop-up showing the code.
+        # - Windows: our own pairing, so the code shows in a dialog (bleak's
+        #   pair() would accept without showing it, and the eyes refuse that).
+        # - Linux: our own BlueZ agent shows the code in a dialog; if it can't
+        #   be set up, the desktop's Bluetooth pop-up asks instead.
+        # Older eyes (an open link) don't need any of it.
+        try:
+            if sys.platform == "win32":
+                paired = await pair_windows(client, name, ask or ask_pairing)
+            elif sys.platform != "darwin":
+                paired = await pair_linux(client, name, ask or ask_pairing)
+            else:
+                paired = True
+        except Exception as error:
+            print("Bluetooth: pairing with %s didn't work (%s); trying anyway" % (name, error))
+            paired = True  # (open-link eyes need none: the subscribe below tells)
+        if not paired:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            raise PairingFailed("Pairing with %s was turned down or didn't finish" % name)
         link = cls(client, name)
         await client.start_notify(CHANNEL, lambda _, data: link.inbox.extend(data))
         return link
@@ -548,7 +968,7 @@ class BleLink:
 
 
 async def hello(link):
-    """Ask the board what it wants: {"size", "rotation", "name"}."""
+    """Ask the board what it wants: {"size", "rotation", "name", "version"}."""
     reader = Reader()
     await link.send(pack(HELLO))
     end = time.monotonic() + 3
@@ -560,31 +980,44 @@ async def hello(link):
     return None
 
 
-async def send_whole(link, kind, data):
+class _Inbox:
+    """Waits for the board's GOTs on a link nothing else reads (send_whole
+    on its own; the Engine has its own, that also hears the other messages)."""
+
+    def __init__(self, link):
+        self.link = link
+        self.reader = Reader()
+
+    async def wait_got(self, index, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            for k, payload in self.reader.feed(await self.link.receive()):
+                if k == GOT and len(payload) >= 2 and struct.unpack("<H", payload[:2])[0] == index:
+                    return True
+            await asyncio.sleep(0.01)
+        return False
+
+
+async def send_whole(link, kind, data, inbox=None):
     """Send a message in small pieces, each one answered (GOT) before the
     next, and sent again if the answer doesn't come: nothing is lost over a
     busy cable or radio. (Boards from version 2.)"""
+    inbox = inbox or _Inbox(link)
     pieces = [data[i:i + PART_SIZE] for i in range(0, len(data), PART_SIZE)] or [b""]
-    reader = Reader()
     for index, piece in enumerate(pieces):
         for attempt in range(6):
+            forget = getattr(inbox, "got", None)
+            if forget is not None:
+                forget.discard(index)  # (an answer to an earlier send of this piece doesn't count)
             await link.send(pack(PART, struct.pack("<HHB", index, len(pieces), kind) + piece))
-            end = time.monotonic() + 3
-            got = False
-            while not got and time.monotonic() < end:
-                for k, payload in reader.feed(await link.receive()):
-                    if k == GOT and len(payload) >= 2 and struct.unpack("<H", payload[:2])[0] == index:
-                        got = True
-                if not got:
-                    await asyncio.sleep(0.01)
-            if got:
+            if await inbox.wait_got(index, 3):
                 break
             print("Piece %d of %d not answered, sending it again" % (index + 1, len(pieces)))
         else:
             raise OSError("the eyes stopped answering (piece %d of %d)" % (index + 1, len(pieces)))
 
 
-async def send_cover(link, info, song):
+async def send_cover(link, info, song, inbox=None):
     """Make the cover for this board and send it (with any rolling lines
     first). Returns its size in bytes."""
     version = info.get("version", 1)
@@ -593,32 +1026,82 @@ async def send_cover(link, info, song):
         await link.send(pack(COVER, jpeg))
         return len(jpeg)
     for line in lines:
-        await send_whole(link, LINE, line)
-    await send_whole(link, COVER, jpeg)
+        await send_whole(link, LINE, line, inbox)
+    await send_whole(link, COVER, jpeg, inbox)
     return len(jpeg) + sum(len(line) for line in lines)
+
+
+def check_settings(changes):
+    """The settings as the eyes take them (see companion.py), or raises
+    ValueError saying what's wrong, in plain words."""
+    out = {}
+    limits = {("pomodoro", "work"): (1, 180, "Focus"), ("pomodoro", "break"): (1, 60, "Short break"),
+              ("pomodoro", "long_break"): (1, 120, "Long break"), ("pomodoro", "rounds"): (1, 12, "Rounds"),
+              ("timer", "minutes"): (1, 600, "Timer")}
+    for name in ("pomodoro", "timer"):
+        part = changes.get(name)
+        if not part:
+            continue
+        good = {}
+        for entry, value in part.items():
+            low, high, label = limits[(name, entry)]
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise ValueError("%s: type a number" % label)
+            if not low <= number <= high:
+                raise ValueError("%s: must be %d to %d" % (label, low, high))
+            good[entry] = int(number) if number == int(number) or entry == "rounds" else number
+        out[name] = good
+    wifi = changes.get("wifi")
+    if wifi:
+        ssid, password = wifi.get("ssid") or "", wifi.get("password") or ""
+        if not 0 < len(ssid) <= 32:
+            raise ValueError("Wi-Fi name: 1 to 32 characters")
+        if password and not 8 <= len(password) <= 63:
+            raise ValueError("Wi-Fi password: 8 to 63 characters (or none, for an open network)")
+        out["wifi"] = {"ssid": ssid, "password": password}
+    return out
 
 
 class Engine:
     """Keeps the eyes up to date with what's playing: finds the board (cable
-    first, then Bluetooth), sends a new cover when the song changes, and
-    reconnects when the link drops. Used by the command line (main below)
-    and by the menu-bar/tray app (eyes_companion_app.py).
+    first, then Bluetooth), sends what's playing and a new cover when the
+    song changes, presses the player's buttons when the eyes ask, sends
+    settings, and reconnects when the link drops. Used by the command line
+    (main below) and by the menu-bar/tray app (eyes_companion_app.py).
 
     link: "auto", "usb" or "bluetooth"; unit: a unit's Bluetooth name, or
-    None for the first one found."""
+    None for the first one found. paused: don't connect (the unit asked to be
+    forgotten) until settings() picks a unit again. on_forget: called when
+    a unit asks to be forgotten (None: the engine stops, as on the command line)."""
 
-    def __init__(self, link="auto", unit=None, port=None, on_change=None):
+    def __init__(self, link="auto", unit=None, port=None, on_change=None, paused=False, on_forget=None,
+                 ask_pairing=None):
+        self.ask_pairing = ask_pairing  # ask(code, unit) -> bool for a Bluetooth pairing code (None: the default)
+        self.ble_wait_until = 0.0  # (after a turned-down pairing: Bluetooth waits a while before asking again)
         self.link_mode = link
         self.unit = unit
         self.port = port
         self.on_change = on_change or (lambda: None)  # called when status or song changes
+        self.on_forget = on_forget
+        self.paused = paused
         self.status = "Starting..."
-        self.song = None  # the Song playing now, or None
+        self.song = None  # the Song in the player now (playing or paused), or None
         self.link = self.info = None
         self.test_asked = False
         self.reconnect_asked = False
         self.stopping = False
         self.sent = None  # the last song whose cover was sent
+        self.requests = []  # [(settings, concurrent Future)] from other threads
+        self.reader = Reader()
+        self.got = set()  # piece numbers the board said it has (GOT)
+        self.saved = None  # the board's answer to the last SETTINGS
+        self.forgotten = False  # the board said FORGET
+        self.poll_at = 0.0  # when to look at the player next
+        self.now_sent = None  # the last NOW sent...
+        self.now_at = 0.0  # ...and when
+        self.cover_sent = None  # (track, had a picture) of the last cover sent (boards from version 4)
 
     def say(self, status):
         if status != self.status:
@@ -627,12 +1110,178 @@ class Engine:
             self.on_change()
 
     def settings(self, link=None, unit=None):
-        """New choices from the app: reconnect with them."""
+        """New choices from the app: reconnect with them (picking a unit
+        also undoes a forget, and a turned-down pairing's wait)."""
+        self.ble_wait_until = 0.0
         if link is not None:
             self.link_mode = link
         self.unit = unit
+        self.paused = False
         self.reconnect_asked = True
 
+    @property
+    def version(self):
+        return (self.info or {}).get("version", 1)
+
+    @property
+    def over_cable(self):
+        return isinstance(self.link, UsbLink)
+
+    # --- settings, from another thread (the tray app) ---
+    def request_settings(self, changes):
+        """Thread-safe: queue settings for the eyes. Returns a
+        concurrent.futures.Future that ends with (ok, why)."""
+        import concurrent.futures
+
+        future = concurrent.futures.Future()
+        self.requests.append((changes, future))
+        return future
+
+    async def send_settings(self, changes):
+        """Send settings to the connected eyes and wait for their answer.
+        Returns (ok, why), why in plain words."""
+        if self.link is None:
+            return False, "The eyes aren't connected."
+        if self.version < 4:
+            return False, "These eyes need the new software (v18) for settings."
+        changes = dict(changes)
+        notes = []
+        if "wifi" in changes and not self.over_cable:
+            changes.pop("wifi")
+            notes.append("Wi-Fi not sent: plug the eyes into this computer with the USB cable for that.")
+        if not changes:
+            return False, " ".join(notes)
+        self.saved = None
+        await self.link.send(pack(SETTINGS, json.dumps(changes).encode()))
+        end = time.monotonic() + 5
+        while self.saved is None and time.monotonic() < end:
+            await self.pump()
+            if self.saved is None:
+                await asyncio.sleep(0.05)
+        if self.saved is None:
+            return False, "No answer from the eyes."
+        ok, why = bool(self.saved.get("ok")), str(self.saved.get("why") or "")
+        if why == "the drive is in dev mode":
+            why = "The eyes use them now, but forget them when restarted: their drive is in dev mode."
+        if ok:
+            why = "Saved on the eyes."
+        if notes:
+            ok = False
+            why = " ".join(notes + [why])
+        return ok, why
+
+    async def serve_requests(self):
+        while self.requests:
+            changes, future = self.requests.pop(0)
+            try:
+                result = await self.send_settings(changes)
+            except Exception as error:
+                result = (False, "Couldn't send: %s" % error)
+                if not future.done():
+                    future.set_result(result)
+                raise
+            if not future.done():
+                future.set_result(result)
+
+    def refuse_requests(self, why):
+        while self.requests:
+            _, future = self.requests.pop(0)
+            if not future.done():
+                future.set_result((False, why))
+
+    # --- what the eyes say ---
+    async def pump(self):
+        """Read what the board sent, and act on it."""
+        if self.link is None:
+            return
+        data = await self.link.receive()
+        if not data:
+            return
+        for kind, payload in self.reader.feed(data):
+            if kind == GOT and len(payload) >= 2:
+                self.got.add(struct.unpack("<H", payload[:2])[0])
+            elif kind == CONTROL:
+                try:
+                    do = json.loads(payload).get("do")
+                except (ValueError, AttributeError):
+                    continue
+                asyncio.get_running_loop().create_task(self.press(do))
+            elif kind == SAVED:
+                try:
+                    self.saved = json.loads(payload)
+                except ValueError:
+                    self.saved = {"ok": False, "why": "an answer that couldn't be read"}
+            elif kind == FORGET:
+                self.forgotten = True
+
+    async def wait_got(self, index, seconds):
+        """(For send_whole.) Hears everything else meanwhile, e.g. a button press."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            await self.pump()
+            if index in self.got:
+                self.got.discard(index)
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def press(self, do):
+        """The eyes' music player: play/pause, next, previous."""
+        print("The eyes asked the player: %s" % do)
+        try:
+            done = await control(do, self.song)
+        except Exception as error:
+            print("Couldn't control the player: %r" % error)
+            done = False
+        if not done:
+            print("No player to control.")
+        self.poll_at = time.monotonic() + 0.4  # (and tell the eyes what changed, soon)
+
+    # --- what's playing, to the eyes ---
+    async def send_now(self, song):
+        now = song.now() if song is not None else (self.now_sent or Song("", "", False).now())
+        await self.link.send(pack(NOW, json.dumps(now).encode()))
+        self.now_sent = now
+        self.now_at = time.monotonic()
+
+    async def show(self, song, last):
+        """Tell the eyes about the song (returns the new `last`)."""
+        if self.version < 4:  # (as before: a cover when a song plays, hidden when it stops or pauses)
+            if song.key() == last:
+                return last
+            self.song = song if song.playing and song.title else None
+            self.on_change()
+            if self.song is not None:
+                await self._send_cover(song)
+            else:
+                await self.link.send(pack(HIDE))
+            return song.key()
+        # Version 4: NOW on every change; the cover once per song (kept while paused).
+        self.song = song if song.title else None
+        if song.now() != self.now_sent:
+            await self.send_now(song)
+            self.on_change()
+        if song.title:
+            cover = (song.track, song.art is not None)
+            if cover != self.cover_sent and not (self.cover_sent and self.cover_sent[0] == song.track
+                                                and not cover[1]):
+                await self._send_cover(song)
+                self.cover_sent = cover
+        elif self.cover_sent is not None:
+            await self.link.send(pack(HIDE))
+            self.cover_sent = None
+        return last
+
+    async def _send_cover(self, song):
+        print("Now playing: %s - %s (%s; sending over %s)" % (
+            song.title, song.artist, "with cover art" if song.art or song.art_url else "no cover art",
+            self.link.name))
+        sent = await send_cover(self.link, self.info, song, self)
+        self.sent = "%s - %s" % (song.title, song.artist)
+        print("Sent (%d KB)." % (sent // 1024))
+        self.on_change()
+
+    # --- the link ---
     async def open_link(self):
         if self.link_mode != "bluetooth":
             port = UsbLink.find(self.port)
@@ -646,9 +1295,14 @@ class Engine:
                     print("No answer on %s (is the serial console open?)" % port)
                 except Exception as error:
                     print("USB:", error)
-        if self.link_mode != "usb":
+        if self.link_mode != "usb" and time.monotonic() >= self.ble_wait_until:
             try:
-                link = await BleLink.connect(self.unit)
+                link = await BleLink.connect(self.unit, ask=self.ask_pairing)
+            except PairingFailed as error:
+                print("Bluetooth: %s; asking again in %d s" % (error, PAIR_HOLD))
+                self.say("Bluetooth pairing turned down (trying again in %d minutes)" % (PAIR_HOLD // 60))
+                self.ble_wait_until = time.monotonic() + PAIR_HOLD
+                link = None
             except Exception as error:
                 print("Bluetooth:", error)
                 link = None
@@ -659,6 +1313,18 @@ class Engine:
                 await link.close()
         return None, None
 
+    async def connect(self):
+        """Find the eyes; True if connected."""
+        self.link, self.info = await self.open_link()
+        if self.link is None:
+            return False
+        self.reader = Reader()
+        self.got = set()
+        self.now_sent = self.cover_sent = None
+        self.poll_at = 0.0
+        self.forgotten = False
+        return True
+
     async def drop(self):
         if self.link is not None:
             try:
@@ -666,6 +1332,19 @@ class Engine:
             except Exception:
                 pass
         self.link = self.info = None
+        self.on_change()
+
+    def _forgotten(self):
+        """The eyes said FORGET: stop connecting until a unit is picked again."""
+        self.forgotten = False
+        self.paused = True
+        self.unit = None
+        self.song = None
+        print("The eyes asked to be forgotten (Forget device in their menu).")
+        if self.on_forget is None:
+            self.stopping = True
+        else:
+            self.on_forget()
 
     async def run(self, once_test=False):
         last = None
@@ -673,11 +1352,29 @@ class Engine:
             if self.reconnect_asked:
                 self.reconnect_asked = False
                 await self.drop()
+            if self.forgotten:
+                # Drop this computer's side of the Bluetooth pairing too (Windows
+                # and Linux; on a Mac, remove it in System Settings > Bluetooth
+                # if it's listed there), so the next pairing starts clean.
+                client = getattr(self.link, "client", None)
+                if client is not None and sys.platform != "darwin":
+                    try:
+                        await client.unpair()
+                    except Exception as error:
+                        print("Bluetooth: couldn't remove the pairing here (%s)" % error)
+                await self.drop()
+                self._forgotten()
+                continue
+            if self.paused:
+                self.say("Forgotten by the eyes: pick your unit in My eyes to connect again")
+                self.refuse_requests("Not connected: pick your unit in My eyes first.")
+                await asyncio.sleep(0.5)
+                continue
             if self.link is None:
                 self.say("Looking for the eyes...")
-                self.link, self.info = await self.open_link()
-                if self.link is None:
+                if not await self.connect():
                     self.say("Eyes not found (trying again)")
+                    self.refuse_requests("The eyes aren't connected.")
                     for _ in range(20):  # 10 s, but notice new settings sooner
                         if self.stopping or self.reconnect_asked:
                             break
@@ -689,39 +1386,63 @@ class Engine:
                 if self.test_asked or once_test:
                     self.test_asked = False
                     song = Song("Test picture", "Companion Eyes", True)
-                    await send_cover(self.link, self.info, song)
+                    await send_cover(self.link, self.info, song, self)
                     print("Sent a test picture.")
+                    self.cover_sent = None  # (the real one again, next)
                     if once_test:
                         await self.drop()
                         return
-                song = await now_playing()
-                if song is not None and song.key() != last:
-                    last = song.key()
-                    self.song = song if song.playing and song.title else None
-                    self.on_change()
-                    if self.song is not None:
-                        print("Now playing: %s - %s (%s; sending over %s)" % (
-                            song.title, song.artist, "with cover art" if song.art or song.art_url else "no cover art",
-                            self.link.name))
-                        sent = await send_cover(self.link, self.info, song)
-                        self.sent = "%s - %s" % (song.title, song.artist)
-                        print("Sent (%d KB)." % (sent // 1024))
-                    else:
-                        await self.link.send(pack(HIDE))
-                await self.link.receive()  # (nothing to read, but keeps the buffer empty)
+                await self.serve_requests()
+                if time.monotonic() >= self.poll_at:
+                    self.poll_at = time.monotonic() + POLL
+                    song = await now_playing()
+                    if song is not None:
+                        last = await self.show(song, last)
+                if self.version >= 4 and time.monotonic() - self.now_at >= KEEP_ALIVE:
+                    await self.send_now(None)  # (keep-alive: the eyes count the app gone after 10 s)
+                await self.pump()
             except Exception as error:
                 self.say("Lost the eyes (%s)" % error)
+                self.refuse_requests("Lost the eyes.")
                 await self.drop()
                 continue
-            for _ in range(int(POLL / 0.25)):
-                if self.stopping or self.test_asked or self.reconnect_asked:
+            # Until the next look: listen for the eyes (button presses) and for new requests.
+            while not (self.stopping or self.test_asked or self.reconnect_asked or self.requests
+                       or self.forgotten or time.monotonic() >= self.poll_at):
+                try:
+                    await self.pump()
+                except Exception as error:
+                    self.say("Lost the eyes (%s)" % error)
+                    await self.drop()
                     break
-                await asyncio.sleep(0.25)
+                if self.version >= 4 and time.monotonic() - self.now_at >= KEEP_ALIVE:
+                    break
+                await asyncio.sleep(0.1)
         await self.drop()
+
+    async def configure(self, changes):
+        """(Command line.) Connect, send settings, say what happened."""
+        self.say("Looking for the eyes...")
+        if not await self.connect():
+            print("Eyes not found.")
+            return False
+        print("Connected to %s (%s)" % (self.info.get("name"), self.link.name))
+        try:
+            ok, why = await self.send_settings(changes)
+        finally:
+            await self.drop()
+        print(("Done. " if ok else "Not done: ") + why)
+        return ok
+
+    async def control_once(self, do):
+        """(Command line, for trying it out.) Press the player's button as if the eyes asked."""
+        song = await now_playing()
+        self.song = song
+        return await control(do, song)
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="Album covers on the eyes")
+    parser = argparse.ArgumentParser(description="Album covers on the eyes (Companion Eyes %s)" % APP_VERSION)
     parser.add_argument("--usb", action="store_true", help="cable only")
     parser.add_argument("--bluetooth", action="store_true", help="Bluetooth only")
     parser.add_argument("--port", help="the board's serial port, if it isn't found by itself")
@@ -729,25 +1450,61 @@ async def main():
     parser.add_argument("--list", action="store_true", help="list the units in Bluetooth range and stop")
     parser.add_argument("--test", action="store_true", help="send a test picture and stop")
     parser.add_argument("--now", action="store_true", help="show what's playing (as the app sees it) and stop")
+    parser.add_argument("--set-timer", type=float, metavar="MINUTES", help="the eyes' Timer length, then stop")
+    parser.add_argument("--set-pomodoro", metavar="WORK,BREAK,LONG,ROUNDS",
+                        help="the eyes' Pomodoro: minutes of focus, break, long break, and rounds, e.g. 25,5,15,4")
+    parser.add_argument("--set-wifi", metavar="NAME", help="the Wi-Fi the eyes use for new faces (asks for the "
+                                                           "password; USB cable only)")
+    parser.add_argument("--control", choices=("toggle", "next", "previous"),
+                        help="press this player button here, as the eyes would, and stop")
+    parser.add_argument("--version", action="version", version="Companion Eyes %s" % APP_VERSION)
     args = parser.parse_args()
 
     if args.now:
         song = await now_playing()
-        if song is None or not song.playing:
+        if song is None or not song.title:
             print("Nothing playing (that the app can see).")
         else:
-            print("Playing: %s - %s (cover: %s)" % (song.title, song.artist,
-                                                    "%d bytes" % len(song.art) if song.art else "none"))
+            print("%s: %s - %s (cover: %s)" % ("Playing" if song.playing else "Paused", song.title, song.artist,
+                                               "%d bytes" % len(song.art) if song.art else "none"))
         return
     if args.list:
         units = await BleLink.scan()
         print("\n".join(name for name, _ in units) or "No units found over Bluetooth.")
         return
-    engine = Engine("usb" if args.usb else "bluetooth" if args.bluetooth else "auto", args.unit, args.port)
+    if args.control:
+        print("Done." if await Engine().control_once(args.control) else "No player to control.")
+        return
+    changes = {}
+    try:
+        if args.set_timer is not None:
+            changes["timer"] = {"minutes": args.set_timer}
+        if args.set_pomodoro:
+            parts = [p.strip() for p in args.set_pomodoro.split(",")]
+            if len(parts) != 4:
+                parser.error("--set-pomodoro wants four numbers, e.g. 25,5,15,4")
+            changes["pomodoro"] = dict(zip(("work", "break", "long_break", "rounds"), parts))
+        if args.set_wifi is not None:
+            import getpass
+
+            changes["wifi"] = {"ssid": args.set_wifi,
+                               "password": getpass.getpass("Password for %s (Enter for none): " % args.set_wifi)}
+        changes = check_settings(changes)
+    except ValueError as error:
+        parser.error(str(error))
+    mode = "usb" if args.usb else "bluetooth" if args.bluetooth else "auto"
+    if changes:
+        if "wifi" in changes and mode == "auto":
+            mode = "usb"  # (Wi-Fi goes by cable only)
+        ok = await Engine(mode, args.unit, args.port).configure(changes)
+        sys.exit(0 if ok else 1)
+    engine = Engine(mode, args.unit, args.port)
     await engine.run(once_test=args.test)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--ask-pairing":  # (the pairing question's own window)
+        pairing_window(sys.argv[2], sys.argv[3])
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
