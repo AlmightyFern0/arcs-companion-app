@@ -47,7 +47,7 @@ import tempfile
 import time
 import urllib.request
 
-APP_VERSION = "2.0"  # (2.0: v18 eyes: what's playing, music buttons, settings, forget)
+APP_VERSION = "2.0.2"  # (2.0.1 and 2.0.2: hangs up after a failed Bluetooth pairing, answers "Look for devices nearby"; 2.0: v18 eyes: what's playing, music buttons, settings, forget)
 
 # --- the messages (the same as companion.py on the board) ---
 MAGIC = b"EYE1"
@@ -220,6 +220,8 @@ def _find_adapter():
         if getattr(sys, "frozen", False):  # (inside the packaged app: Contents/Resources on a Mac)
             roots.insert(0, os.path.join(os.path.dirname(sys.executable), "..", "Resources", "mediaremote-adapter"))
             roots.insert(0, os.path.join(getattr(sys, "_MEIPASS", HERE), "mediaremote-adapter"))
+        elif sys.platform == "darwin":  # (run from its folder: the installed app's copy will do)
+            roots.append("/Applications/Companion Eyes.app/Contents/Resources/mediaremote-adapter")
         roots = [os.path.realpath(root) for root in roots]  # (the helper wants absolute, plain paths)
         if sys.platform == "darwin":
             for root in roots:  # (downloaded: macOS may refuse to load the helper until this mark is gone)
@@ -650,6 +652,7 @@ class PairingFailed(Exception):
 
 
 PAIR_HOLD = 120.0  # seconds Bluetooth waits after a turned-down pairing, before asking again
+PAIR_TIME = 75.0  # seconds the pairing may take (a Mac pairs while we subscribe), before we hang up
 PAIR_QUESTION = ("Pair with %s?\n\nCheck that the eyes show the same code:\n\n%s\n\n"
                  "Then tap the eyes to accept there too.")
 
@@ -886,6 +889,7 @@ async def pair_linux(client, unit, ask):
 
 class BleLink:
     name = "Bluetooth"
+    looking = set()  # the units the last scan() found with "Look for devices nearby" on
 
     def __init__(self, client, unit):
         self.client = client
@@ -898,25 +902,52 @@ class BleLink:
 
         found = await BleakScanner.discover(timeout=seconds, service_uuids=[SERVICE], return_adv=True)
         units = []
+        BleLink.looking = set()
         for device, adv in found.values():
             if SERVICE in [u.lower() for u in adv.service_uuids]:
-                units.append((adv.local_name or device.name or device.address, device))
+                name = adv.local_name or device.name or device.address
+                units.append((name, device))
+                if (getattr(adv, "manufacturer_data", None) or {}).get(0xFFFF) == b"L":
+                    BleLink.looking.add(name)
         return sorted(units, key=lambda u: u[0])
 
     @classmethod
-    async def connect(cls, unit=None, ask=None):
+    async def connect(cls, unit=None, ask=None, say=None, only_looking=False):
         """Connect (and pair, if this computer hasn't yet) to the unit, or the
-        first one found. ask(code, unit) -> bool: shows a pairing code to
-        the person (code like "123 456"); None: ask_pairing."""
+        first one found (one that's looking for devices comes first).
+        ask(code, unit) -> bool: shows a pairing code to the person (code
+        like "123 456"); None: ask_pairing. say(text): how it's going.
+        only_looking: leave alone units that aren't looking for devices.
+        Whatever goes wrong, it hangs up: the eyes can't be found by anyone
+        while a computer is connected to them."""
         from bleak import BleakClient
 
         units = await cls.scan()
         if unit:
             units = [u for u in units if u[0].lower() == unit.lower()]
+        if only_looking:
+            units = [u for u in units if u[0] in cls.looking]
         if not units:
             return None
-        name, device = units[0]
+        name, device = min(units, key=lambda u: u[0] not in cls.looking)
+        if say is not None:
+            say("Found %s: if a code shows, accept it on both screens" % name)
         client = BleakClient(device)
+        try:
+            return await cls._pair_and_listen(client, name, ask)
+        except BaseException as error:
+            try:
+                await asyncio.wait_for(client.disconnect(), 5)
+            except Exception:
+                pass
+            if isinstance(error, Exception) and "removed pairing" in str(error).lower():
+                # (the eyes forgot this computer, or were wiped; it still has the old keys)
+                raise PairingFailed("%s no longer knows this computer. In the computer's Bluetooth settings, "
+                                    "forget %s, then try again" % (name, name)) from error
+            raise
+
+    @classmethod
+    async def _pair_and_listen(cls, client, name, ask):
         await client.connect()
         # The eyes' Bluetooth link is private (v18): this computer pairs with
         # them once. With BLUETOOTH_ENCRYPT = "code" on the eyes, both screens
@@ -939,14 +970,20 @@ class BleLink:
         except Exception as error:
             print("Bluetooth: pairing with %s didn't work (%s); trying anyway" % (name, error))
             paired = True  # (open-link eyes need none: the subscribe below tells)
+        failed = "Pairing with %s was turned down or didn't finish" % name
         if not paired:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            raise PairingFailed("Pairing with %s was turned down or didn't finish" % name)
+            raise PairingFailed(failed)
         link = cls(client, name)
-        await client.start_notify(CHANNEL, lambda _, data: link.inbox.extend(data))
+        try:
+            await asyncio.wait_for(
+                client.start_notify(CHANNEL, lambda _, data: link.inbox.extend(data)), PAIR_TIME)
+        except asyncio.TimeoutError as error:
+            raise PairingFailed(failed) from error
+        except Exception as error:
+            print("Bluetooth: %s: %s" % (name, error))
+            if sys.platform == "darwin" and "removed pairing" not in str(error).lower():
+                raise PairingFailed(failed) from error  # (on a Mac this is where it pairs)
+            raise
         return link
 
     async def send(self, data):
@@ -1079,6 +1116,7 @@ class Engine:
     def __init__(self, link="auto", unit=None, port=None, on_change=None, paused=False, on_forget=None,
                  ask_pairing=None):
         self.ask_pairing = ask_pairing  # ask(code, unit) -> bool for a Bluetooth pairing code (None: the default)
+        self.pair_trouble = None  # what went wrong with the last pairing, until one works
         self.ble_wait_until = 0.0  # (after a turned-down pairing: Bluetooth waits a while before asking again)
         self.link_mode = link
         self.unit = unit
@@ -1113,6 +1151,7 @@ class Engine:
         """New choices from the app: reconnect with them (picking a unit
         also undoes a forget, and a turned-down pairing's wait)."""
         self.ble_wait_until = 0.0
+        self.pair_trouble = None
         if link is not None:
             self.link_mode = link
         self.unit = unit
@@ -1295,21 +1334,26 @@ class Engine:
                     print("No answer on %s (is the serial console open?)" % port)
                 except Exception as error:
                     print("USB:", error)
-        if self.link_mode != "usb" and time.monotonic() >= self.ble_wait_until:
+        if self.link_mode != "usb":
+            # (after a failed pairing it waits a while, unless the eyes are asked to look for devices)
+            waiting = time.monotonic() < self.ble_wait_until
             try:
-                link = await BleLink.connect(self.unit, ask=self.ask_pairing)
+                link = await BleLink.connect(self.unit, ask=self.ask_pairing, say=self.say, only_looking=waiting)
+                if link is not None:
+                    self.pair_trouble = None
             except PairingFailed as error:
                 print("Bluetooth: %s; asking again in %d s" % (error, PAIR_HOLD))
-                self.say("Bluetooth pairing turned down (trying again in %d minutes)" % (PAIR_HOLD // 60))
+                self.pair_trouble = str(error)
                 self.ble_wait_until = time.monotonic() + PAIR_HOLD
                 link = None
             except Exception as error:
-                print("Bluetooth:", error)
+                print("Bluetooth:", str(error) or "no answer (%s)" % type(error).__name__)
                 link = None
             if link is not None:
                 info = await hello(link)
                 if info:
                     return link, info
+                print("Bluetooth: connected, but the eyes didn't answer")
                 await link.close()
         return None, None
 
@@ -1371,9 +1415,10 @@ class Engine:
                 await asyncio.sleep(0.5)
                 continue
             if self.link is None:
-                self.say("Looking for the eyes...")
+                if self.pair_trouble is None:
+                    self.say("Looking for the eyes...")
                 if not await self.connect():
-                    self.say("Eyes not found (trying again)")
+                    self.say(self.pair_trouble or "Eyes not found (trying again)")
                     self.refuse_requests("The eyes aren't connected.")
                     for _ in range(20):  # 10 s, but notice new settings sooner
                         if self.stopping or self.reconnect_asked:

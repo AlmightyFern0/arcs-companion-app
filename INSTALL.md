@@ -58,7 +58,7 @@ Click the icon, then **Settings (timers, Wi-Fi)...**:
 Nothing is sent while you type. Click **Done** to confirm: only then are the settings sent to the
 eyes, and the window says **Saved on the eyes.** (and closes), or what went wrong (it stays
 open so you can fix it). **Cancel**, or closing the window, sends nothing.
-On the eyes, start a timer from their menu (hold a finger on the face for 3 seconds).
+On the eyes, start a timer from their menu (hold a finger on the face for 1.5 seconds).
 
 ## 5. Pairing over Bluetooth (once)
 The first time the app connects to your eyes over Bluetooth, the computer and the eyes pair, so
@@ -73,8 +73,8 @@ that only your computer can talk to them and nobody can listen in. **Both screen
   `bluetoothctl`, and type `yes` when it asks "Confirm passkey 123456".
 
 Say yes on both: the computer and the eyes. You only do this once; after that they find each other
-by themselves. If you said no by mistake, the app asks again after 2 minutes (or pick your unit
-again in **My eyes**). The USB cable never needs pairing.
+by themselves. If you said no by mistake, tap **Look for devices nearby** in the eyes' menu and the
+app asks again (or pick your unit again in **My eyes**). The USB cable never needs pairing.
 
 ## 6. Forget device
 **Forget device** in the eyes' menu makes the eyes and the app forget each other (handy before
@@ -95,8 +95,13 @@ choose **Forget This Device**, then try again.
 - **"These eyes need the new software":** the eyes are an older version; the timers and Wi-Fi
   settings need the v18 eyes. Covers still work.
 - **"Forgotten by the eyes":** someone used Forget device: pick your unit again in **My eyes**.
-- **"Bluetooth pairing turned down":** the code was turned down (or not answered in 30 seconds)
-  on the eyes or on the computer. It asks again after 2 minutes; check the codes match and say yes
-  on both.
+- **"Pairing with eyes-XXXX was turned down or didn't finish":** the code was turned down (or not
+  answered in 30 seconds) on the eyes or on the computer. To try again at once, open the eyes' menu
+  and tap **Look for devices nearby**; check the codes match and say yes on both. (By itself the app
+  asks again after 2 minutes.)
+- **"eyes-XXXX no longer knows this computer":** the eyes forgot this computer, but it still has the
+  old pairing. In the computer's Bluetooth settings, forget `eyes-XXXX`, then try again.
+- **The eyes aren't in the Mac's Bluetooth settings:** that's normal before pairing. They're found from
+  this app, not from there.
 - **The code never shows:** make sure only one program is connecting to the eyes, and that your
   computer's Bluetooth is on. Plugging in the USB cable always works, without pairing.
